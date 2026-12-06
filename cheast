@@ -1,11 +1,22 @@
 --[[
-    GHOST | SECOND SEA V3
-    1. AUTO CHEST + INSTANT TP
-    2. ISLAND INSTANT TP
-    3. LOCAL ESP
+    GHOST | SECOND SEA CHEST + INSTANT TP V4
 
-    Client-side utility.
-    Collection behavior depends on game mechanics and executor support.
+    BUTTON 1: AUTO CHEST + INSTANT TP
+    - Collects chests island by island.
+    - Remembers collected chest positions for the whole route.
+    - Ignores respawned chests at already visited positions.
+    - Moves to the next island after finishing the current island.
+    - Starts a new cycle after completing the full route.
+    - Failed chests are retried in the next cycle.
+
+    BUTTON 2: INSTANT TP
+    - Teleports between recognized Second Sea islands.
+    - Does not collect chests.
+
+    ESP:
+    - No visible ESP.
+    - Internal chest and island scanner remains active.
+    - No chest labels, highlights, or ESP markers are created.
 ]]
 
 repeat task.wait() until game:IsLoaded()
@@ -16,48 +27,40 @@ local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local StarterGui = game:GetService("StarterGui")
 
-local Player = Players.LocalPlayer
+local LocalPlayer = Players.LocalPlayer
 
---------------------------------------------------
--- ENVIRONMENT
---------------------------------------------------
-
-local Env = _G
+local SharedEnv = _G
 
 pcall(function()
     if type(getgenv) == "function" then
-        Env = getgenv()
+        SharedEnv = getgenv()
     end
 end)
 
-if type(Env.GhostV3Cleanup) == "function" then
-    pcall(Env.GhostV3Cleanup)
+if type(SharedEnv.GhostSecondSeaCleanup) == "function" then
+    pcall(SharedEnv.GhostSecondSeaCleanup)
 end
 
 --------------------------------------------------
--- CONFIGURATION
+-- CONFIG
 --------------------------------------------------
 
-local Config = {
+local CONFIG = {
     ChestTag = "_ChestTagged",
 
     IslandMaxDistance = 2600,
 
+    ChestHeight = 0.7,
     IslandHeight = 75,
-    ChestHeight = 3,
 
     TouchAttempts = 4,
-    TouchWait = 0.6,
+    TouchWait = 0.35,
 
-    ChestPause = 0.2,
-    IslandPause = 0.8,
+    ChestPause = 0.12,
+    IslandPause = 0.65,
     RoutePause = 2,
 
-    ScannerInterval = 0.8,
-
-    MaxChestESP = 150,
-
-    ESPEnabled = true,
+    ScannerInterval = 0.75,
 }
 
 --------------------------------------------------
@@ -67,10 +70,11 @@ local Config = {
 local State = {
     AutoChest = false,
     IslandTP = false,
-    ESP = true,
 
     AutoToken = 0,
     TPTToken = 0,
+
+    Gui = nil,
 
     ActiveIsland = "Waiting",
 
@@ -78,103 +82,14 @@ local State = {
     CollectedCount = 0,
     FailedCount = 0,
 
-    LastError = "None",
+    CycleNumber = 1,
 }
 
-local Collected = {}
-local Failed = {}
-
-local ChestESP = {}
-local IslandESP = {}
-
-local CurrentIslands = {}
-
 --------------------------------------------------
--- NOTIFICATION
+-- ISLAND ALIASES
 --------------------------------------------------
 
-local function Notify(message)
-    pcall(function()
-        StarterGui:SetCore("SendNotification", {
-            Title = "GHOST V3",
-            Text = tostring(message),
-            Duration = 3
-        })
-    end)
-end
-
---------------------------------------------------
--- CHARACTER
---------------------------------------------------
-
-local function GetCharacter()
-    local character = Player.Character
-    if not character then
-        return nil, nil, nil
-    end
-
-    local humanoid = character:FindFirstChildOfClass("Humanoid")
-    local root = character:FindFirstChild("HumanoidRootPart")
-
-    return character, humanoid, root
-end
-
---------------------------------------------------
--- POSITION
---------------------------------------------------
-
-local function GetPosition(object)
-    if not object then return nil end
-
-    local ok, position = pcall(function()
-        if object:IsA("BasePart") then
-            return object.Position
-        end
-
-        if object:IsA("Model") then
-            return object:GetPivot().Position
-        end
-
-        local part = object:FindFirstChildWhichIsA("BasePart", true)
-
-        return part and part.Position
-    end)
-
-    if ok then
-        return position
-    end
-
-    return nil
-end
-
-local function GetAdornee(object)
-    if not object then return nil end
-
-    if object:IsA("BasePart") then
-        return object
-    end
-
-    if object:IsA("Model") then
-        return object.PrimaryPart
-            or object:FindFirstChildWhichIsA("BasePart", true)
-    end
-
-    return object:FindFirstChildWhichIsA("BasePart", true)
-end
-
---------------------------------------------------
--- NORMALIZATION
---------------------------------------------------
-
-local function Normalize(text)
-    return string.lower(tostring(text)):gsub("[^%w]", "")
-end
-
---------------------------------------------------
--- ISLAND DATABASE
---------------------------------------------------
-
-local IslandAliases = {
+local LOCATION_TO_ISLAND = {
     firstspot = "kingdom",
     fristspot = "kingdom",
     thecafe = "kingdom",
@@ -183,8 +98,8 @@ local IslandAliases = {
     flamingomansion = "kingdom",
     flamingoroom = "kingdom",
     factory = "kingdom",
-    colosseum = "kingdom",
     colossuim = "kingdom",
+    colosseum = "kingdom",
 
     greenzone = "green",
 
@@ -207,144 +122,134 @@ local IslandAliases = {
 
     ussopisland = "usopp",
     usoppisland = "usopp",
-    usoapsisland = "usopp",
     usoppsisland = "usopp",
-}
-
-local IslandOrder = {
-    {key = "kingdom", name = "Kingdom of Rose"},
-    {key = "green", name = "Green Zone"},
-    {key = "darkarena", name = "Dark Arena"},
-    {key = "graveyard", name = "Graveyard"},
-    {key = "snow", name = "Snow Mountain"},
-    {key = "hotcold", name = "Hot and Cold"},
-    {key = "cursed", name = "Cursed Ship"},
-    {key = "ice", name = "Ice Castle"},
-    {key = "forgotten", name = "Forgotten Island"},
-    {key = "usopp", name = "Usoap's Island"},
+    usoapsisland = "usopp",
+    ussoppsisland = "usopp",
 }
 
 --------------------------------------------------
--- DISTANCE
+-- ISLAND ORDER
 --------------------------------------------------
 
-local function FlatDistance(a, b)
-    local dx = a.X - b.X
-    local dz = a.Z - b.Z
+local ISLAND_ORDER = {
+    { key = "kingdom", name = "Kingdom of Rose" },
+    { key = "green", name = "Green Zone" },
+    { key = "darkarena", name = "Dark Arena" },
+    { key = "graveyard", name = "Graveyard" },
+    { key = "snow", name = "Snow Mountain" },
+    { key = "hotcold", name = "Hot and Cold" },
+    { key = "cursed", name = "Cursed Ship" },
+    { key = "ice", name = "Ice Castle" },
+    { key = "forgotten", name = "Forgotten Island" },
+    { key = "usopp", name = "Usoap's Island" },
+}
 
-    return math.sqrt(dx * dx + dz * dz)
+--------------------------------------------------
+-- ROUTE MEMORY
+--------------------------------------------------
+
+local CollectedThisCycle = {}
+local FailedThisCycle = {}
+
+local CurrentIslandList = {}
+
+--------------------------------------------------
+-- NOTIFICATION
+--------------------------------------------------
+
+local function notify(message)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = "GHOST | SECOND SEA V4",
+            Text = tostring(message),
+            Duration = 3,
+        })
+    end)
 end
 
 --------------------------------------------------
--- ISLAND SCANNER
+-- NORMALIZE NAME
 --------------------------------------------------
 
-local function BuildIslandList()
-    local origin = Workspace:FindFirstChild("_WorldOrigin")
-    local locations = origin and origin:FindFirstChild("Locations")
-
-    if not locations then
-        return {}
-    end
-
-    local grouped = {}
-
-    for _, marker in ipairs(locations:GetChildren()) do
-        local key = IslandAliases[Normalize(marker.Name)]
-        local position = GetPosition(marker)
-
-        if key and position then
-            grouped[key] = grouped[key] or {
-                key = key,
-                anchors = {},
-                name = ""
-            }
-
-            table.insert(grouped[key].anchors, {
-                instance = marker,
-                position = position
-            })
-        end
-    end
-
-    local result = {}
-
-    for _, definition in ipairs(IslandOrder) do
-        local island = grouped[definition.key]
-
-        if island and #island.anchors > 0 then
-            island.name = definition.name
-            table.insert(result, island)
-        end
-    end
-
-    return result
+local function normalizeName(value)
+    return string.lower(tostring(value)):gsub("[^%w]", "")
 end
 
-local function GetNearestAnchor(island)
-    local _, _, root = GetCharacter()
+--------------------------------------------------
+-- CHARACTER
+--------------------------------------------------
 
-    if not root then
-        return island.anchors[1]
-            and island.anchors[1].position
+local function getCharacterParts()
+    local character = LocalPlayer.Character
+
+    if not character then
+        return nil, nil, nil
     end
 
-    local best
-    local bestDistance = math.huge
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local root = character:FindFirstChild("HumanoidRootPart")
 
-    for _, anchor in ipairs(island.anchors) do
-        local distance = FlatDistance(
-            root.Position,
-            anchor.position
+    return character, humanoid, root
+end
+
+--------------------------------------------------
+-- INSTANCE POSITION
+--------------------------------------------------
+
+local function getPosition(instance)
+    if not instance then
+        return nil
+    end
+
+    local ok, position = pcall(function()
+        if instance:IsA("BasePart") then
+            return instance.Position
+        end
+
+        if instance:IsA("Model") then
+            return instance:GetPivot().Position
+        end
+
+        local part = instance:FindFirstChildWhichIsA(
+            "BasePart",
+            true
         )
 
-        if distance < bestDistance then
-            bestDistance = distance
-            best = anchor.position
-        end
-    end
+        return part and part.Position or nil
+    end)
 
-    return best
+    return ok and position or nil
 end
 
 --------------------------------------------------
--- CHEST ISLAND DETECTION
+-- CHEST PARTS
 --------------------------------------------------
 
-local function GetChestIsland(chest, islands)
-    local position = GetPosition(chest)
+local function getChestParts(chest)
+    local parts = {}
 
-    if not position then return nil end
+    if not chest then
+        return parts
+    end
 
-    local closestKey
-    local closestDistance = math.huge
-
-    for _, island in ipairs(islands) do
-        for _, anchor in ipairs(island.anchors) do
-            local distance = FlatDistance(
-                position,
-                anchor.position
-            )
-
-            if distance < closestDistance then
-                closestDistance = distance
-                closestKey = island.key
+    if chest:IsA("BasePart") then
+        table.insert(parts, chest)
+    else
+        for _, descendant in ipairs(chest:GetDescendants()) do
+            if descendant:IsA("BasePart") then
+                table.insert(parts, descendant)
             end
         end
     end
 
-    if closestDistance <= Config.IslandMaxDistance then
-        return closestKey
-    end
-
-    return nil
+    return parts
 end
 
 --------------------------------------------------
 -- CHEST STATUS
 --------------------------------------------------
 
-local function IsChestAvailable(chest)
+local function chestIsAvailable(chest)
     if not chest or not chest.Parent then
         return false
     end
@@ -362,14 +267,14 @@ local function IsChestAvailable(chest)
     pcall(function()
         tagged = CollectionService:HasTag(
             chest,
-            Config.ChestTag
+            CONFIG.ChestTag
         )
     end)
 
     return tagged
 end
 
-local function IsChestCollected(chest)
+local function chestCollectedOrGone(chest)
     if not chest or not chest.Parent then
         return true
     end
@@ -382,39 +287,174 @@ local function IsChestCollected(chest)
         return true
     end
 
-    return not IsChestAvailable(chest)
+    local tagged = false
+
+    pcall(function()
+        tagged = CollectionService:HasTag(
+            chest,
+            CONFIG.ChestTag
+        )
+    end)
+
+    return not tagged
 end
 
 --------------------------------------------------
--- CHEST KEY
+-- CHEST POSITION KEY
 --------------------------------------------------
 
-local function ChestKey(chest)
-    local position = GetPosition(chest)
+local function chestKey(chest)
+    local position = getPosition(chest)
 
     if not position then
         return tostring(chest)
     end
 
-    local function Snap(number)
+    local function snap(number)
         return math.floor(number / 4 + 0.5)
     end
 
     return string.format(
         "%s:%d:%d:%d",
         tostring(chest.Name),
-        Snap(position.X),
-        Snap(position.Y),
-        Snap(position.Z)
+        snap(position.X),
+        snap(position.Y),
+        snap(position.Z)
     )
+end
+
+--------------------------------------------------
+-- DISTANCE
+--------------------------------------------------
+
+local function flatDistance(a, b)
+    local dx = a.X - b.X
+    local dz = a.Z - b.Z
+
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+--------------------------------------------------
+-- BUILD ISLAND LIST
+--------------------------------------------------
+
+local function buildIslandList()
+    local origin = Workspace:FindFirstChild("_WorldOrigin")
+    local locations = origin and origin:FindFirstChild("Locations")
+
+    if not locations then
+        return {}
+    end
+
+    local grouped = {}
+
+    for _, marker in ipairs(locations:GetChildren()) do
+        local key = LOCATION_TO_ISLAND[
+            normalizeName(marker.Name)
+        ]
+
+        local position = getPosition(marker)
+
+        if key and position then
+            grouped[key] = grouped[key] or {
+                key = key,
+                name = "",
+                anchors = {},
+            }
+
+            table.insert(grouped[key].anchors, {
+                instance = marker,
+                position = position,
+                markerName = marker.Name,
+            })
+        end
+    end
+
+    local result = {}
+
+    for _, definition in ipairs(ISLAND_ORDER) do
+        local island = grouped[definition.key]
+
+        if island and #island.anchors > 0 then
+            island.name = definition.name
+            table.insert(result, island)
+        end
+    end
+
+    return result
+end
+
+--------------------------------------------------
+-- FIND CHEST ISLAND
+--------------------------------------------------
+
+local function getChestIslandKey(chest, islands)
+    local position = getPosition(chest)
+
+    if not position then
+        return nil
+    end
+
+    local closestKey = nil
+    local closestDistance = math.huge
+
+    for _, island in ipairs(islands) do
+        for _, anchor in ipairs(island.anchors) do
+            local distance = flatDistance(
+                position,
+                anchor.position
+            )
+
+            if distance < closestDistance then
+                closestDistance = distance
+                closestKey = island.key
+            end
+        end
+    end
+
+    if closestDistance <= CONFIG.IslandMaxDistance then
+        return closestKey
+    end
+
+    return nil
+end
+
+--------------------------------------------------
+-- NEAREST ISLAND ANCHOR
+--------------------------------------------------
+
+local function getNearestAnchor(island)
+    local _, _, root = getCharacterParts()
+
+    if not root then
+        return island.anchors[1]
+            and island.anchors[1].position
+    end
+
+    local best = nil
+    local bestDistance = math.huge
+
+    for _, anchor in ipairs(island.anchors) do
+        local distance = flatDistance(
+            root.Position,
+            anchor.position
+        )
+
+        if distance < bestDistance then
+            best = anchor.position
+            bestDistance = distance
+        end
+    end
+
+    return best
 end
 
 --------------------------------------------------
 -- INSTANT TELEPORT
 --------------------------------------------------
 
-local function InstantTP(position)
-    local character, humanoid, root = GetCharacter()
+local function instantTeleport(position)
+    local character, humanoid, root = getCharacterParts()
 
     if not character or not humanoid or not root then
         return false
@@ -424,46 +464,32 @@ local function InstantTP(position)
         return false
     end
 
-    local success = pcall(function()
+    local target = CFrame.new(position)
+
+    pcall(function()
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
-
-        character:PivotTo(CFrame.new(position))
     end)
 
-    return success
-end
+    local ok = pcall(function()
+        character:PivotTo(target)
+    end)
 
---------------------------------------------------
--- CHEST PARTS
---------------------------------------------------
-
-local function GetChestParts(chest)
-    local parts = {}
-
-    if chest:IsA("BasePart") then
-        table.insert(parts, chest)
-    else
-        for _, object in ipairs(chest:GetDescendants()) do
-            if object:IsA("BasePart") then
-                table.insert(parts, object)
-            end
-        end
+    if not ok then
+        ok = pcall(function()
+            root.CFrame = target
+        end)
     end
 
-    table.sort(parts, function(a, b)
-        return a.Size.Magnitude > b.Size.Magnitude
-    end)
-
-    return parts
+    return ok
 end
 
 --------------------------------------------------
--- TOUCH SUPPORT
+-- TOUCH FUNCTION
 --------------------------------------------------
 
-local function GetTouchFunction()
-    local touch
+local function getTouchFunction()
+    local touch = nil
 
     pcall(function()
         if type(firetouchinterest) == "function" then
@@ -475,61 +501,77 @@ local function GetTouchFunction()
 end
 
 --------------------------------------------------
--- COLLECT CHEST
+-- TRY COLLECT CHEST
 --------------------------------------------------
 
-local function TryCollect(chest, token)
-    if not IsChestAvailable(chest) then
-        return IsChestCollected(chest)
+local function tryCollectChest(chest, token)
+    if not chestIsAvailable(chest) then
+        return chestCollectedOrGone(chest)
     end
 
-    local parts = GetChestParts(chest)
-
-    if #parts == 0 then
-        return false
-    end
-
+    local parts = getChestParts(chest)
     local touchPart = parts[1]
 
-    local target = touchPart.Position
-        + Vector3.new(
-            0,
-            math.max(
-                2,
-                touchPart.Size.Y * 0.5 + Config.ChestHeight
-            ),
-            0
-        )
-
-    if not InstantTP(target) then
+    if not touchPart then
         return false
     end
 
-    task.wait(0.25)
+    local _, _, root = getCharacterParts()
 
-    local touch = GetTouchFunction()
+    if not root then
+        return false
+    end
 
-    for attempt = 1, Config.TouchAttempts do
+    local target = touchPart.Position + Vector3.new(
+        0,
+        math.max(
+            1.5,
+            touchPart.Size.Y * 0.5 + CONFIG.ChestHeight
+        ),
+        0
+    )
+
+    if not instantTeleport(target) then
+        return false
+    end
+
+    task.wait(0.2)
+
+    local touch = getTouchFunction()
+
+    for attempt = 1, CONFIG.TouchAttempts do
         if not State.AutoChest or token ~= State.AutoToken then
             return false
         end
 
-        if IsChestCollected(chest) then
+        if chestCollectedOrGone(chest) then
             return true
         end
 
-        local _, _, root = GetCharacter()
+        local currentRoot = select(3, getCharacterParts())
 
-        if root and touchPart.Parent and touch then
-            for index = 1, math.min(#parts, 5) do
-                local part = parts[index]
+        if currentRoot and touchPart.Parent then
+            pcall(function()
+                currentRoot.CFrame = CFrame.new(target)
+            end)
 
-                if part and part.Parent then
-                    pcall(function()
-                        touch(root, part, 0)
-                        task.wait(0.08)
-                        touch(root, part, 1)
-                    end)
+            if touch then
+                pcall(function()
+                    touch(currentRoot, touchPart, 0)
+                    task.wait(0.1)
+                    touch(currentRoot, touchPart, 1)
+                end)
+
+                for i = 2, math.min(#parts, 4) do
+                    local part = parts[i]
+
+                    if part and part.Parent then
+                        pcall(function()
+                            touch(currentRoot, part, 0)
+                            task.wait(0.04)
+                            touch(currentRoot, part, 1)
+                        end)
+                    end
                 end
             end
         end
@@ -537,71 +579,78 @@ local function TryCollect(chest, token)
         local started = os.clock()
 
         repeat
-            if IsChestCollected(chest) then
+            if chestCollectedOrGone(chest) then
                 return true
             end
 
             task.wait(0.05)
 
-        until os.clock() - started >= Config.TouchWait
+        until os.clock() - started >= CONFIG.TouchWait
     end
 
-    return IsChestCollected(chest)
+    return chestCollectedOrGone(chest)
 end
 
 --------------------------------------------------
 -- GET AVAILABLE CHESTS
 --------------------------------------------------
 
-local function GetAvailableChests()
-    local result = {}
+local function getAvailableChests()
+    local list = {}
 
     local ok, tagged = pcall(function()
-        return CollectionService:GetTagged(Config.ChestTag)
+        return CollectionService:GetTagged(CONFIG.ChestTag)
     end)
 
     if not ok then
-        return result
+        return list
     end
 
     for _, chest in ipairs(tagged) do
-        if IsChestAvailable(chest) then
-            table.insert(result, chest)
+        if chestIsAvailable(chest) then
+            table.insert(list, chest)
         end
     end
 
-    return result
+    State.AvailableChests = #list
+
+    return list
 end
 
 --------------------------------------------------
--- NEAREST CHEST
+-- FIND NEXT CHEST ON CURRENT ISLAND
 --------------------------------------------------
 
-local function GetNearestChest(island, islands)
-    local _, _, root = GetCharacter()
+local function getNearestChestForIsland(island, islands)
+    local _, _, root = getCharacterParts()
 
-    if not root then return nil end
+    if not root then
+        return nil
+    end
 
-    local collected = Collected[island.key] or {}
-    local failed = Failed[island.key] or {}
+    local collected = CollectedThisCycle[island.key] or {}
+    local failed = FailedThisCycle[island.key] or {}
 
-    local nearest
+    local nearest = nil
     local nearestDistance = math.huge
 
-    for _, chest in ipairs(GetAvailableChests()) do
-        if GetChestIsland(chest, islands) == island.key then
-            local key = ChestKey(chest)
+    for _, chest in ipairs(getAvailableChests()) do
+        if getChestIslandKey(chest, islands) == island.key then
+            local key = chestKey(chest)
 
+            -- Ignore already collected positions.
+            -- Also ignore failed positions until the next route.
             if not collected[key] and not failed[key] then
-                local position = GetPosition(chest)
+                local position = getPosition(chest)
 
                 if position then
-                    local distance =
-                        (root.Position - position).Magnitude
+                    local distance = (
+                        root.Position - position
+                    ).Magnitude
 
                     if distance < nearestDistance then
-                        nearestDistance = distance
                         nearest = chest
+                        nearestDistance = distance
                     end
                 end
             end
@@ -612,82 +661,105 @@ local function GetNearestChest(island, islands)
 end
 
 --------------------------------------------------
--- COLLECT ISLAND
+-- COLLECT ONE ISLAND
 --------------------------------------------------
 
-local function CollectIsland(island, islands, token)
-    Collected[island.key] = Collected[island.key] or {}
-    Failed[island.key] = Failed[island.key] or {}
+local function collectIsland(island, islands, token)
+    CollectedThisCycle[island.key] =
+        CollectedThisCycle[island.key] or {}
+
+    FailedThisCycle[island.key] =
+        FailedThisCycle[island.key] or {}
 
     State.ActiveIsland = island.name
 
-    local anchor = GetNearestAnchor(island)
+    local anchor = getNearestAnchor(island)
 
     if anchor then
-        InstantTP(
-            anchor + Vector3.new(0, Config.IslandHeight, 0)
+        instantTeleport(
+            anchor + Vector3.new(0, CONFIG.IslandHeight, 0)
         )
     end
 
-    task.wait(Config.IslandPause)
+    task.wait(CONFIG.IslandPause)
 
     while State.AutoChest and token == State.AutoToken do
-        local chest = GetNearestChest(island, islands)
+        local chest = getNearestChestForIsland(
+            island,
+            islands
+        )
 
+        -- No remaining unprocessed chest on this island.
         if not chest then
             break
         end
 
-        local key = ChestKey(chest)
-        local success = TryCollect(chest, token)
+        local key = chestKey(chest)
+
+        local success = tryCollectChest(chest, token)
 
         if success then
-            Collected[island.key][key] = true
+            CollectedThisCycle[island.key][key] = true
             State.CollectedCount += 1
         else
-            Failed[island.key][key] = true
+            -- Failed chest is skipped for this route.
+            -- It will be retried after the full route finishes.
+            FailedThisCycle[island.key][key] = true
             State.FailedCount += 1
         end
 
-        task.wait(Config.ChestPause)
+        task.wait(CONFIG.ChestPause)
     end
+end
+
+--------------------------------------------------
+-- RESET FULL ROUTE MEMORY
+--------------------------------------------------
+
+local function resetRouteMemory()
+    CollectedThisCycle = {}
+    FailedThisCycle = {}
+
+    State.CycleNumber += 1
 end
 
 --------------------------------------------------
 -- AUTO CHEST ROUTE
 --------------------------------------------------
 
-local function RunAutoChest(token)
-    Notify("AUTO CHEST started")
+local function runAutoChest(token)
+    notify("V4 Auto Chest started")
 
     while State.AutoChest and token == State.AutoToken do
-        CurrentIslands = BuildIslandList()
+        CurrentIslandList = buildIslandList()
 
-        if #CurrentIslands == 0 then
+        if #CurrentIslandList == 0 then
             State.ActiveIsland = "No island markers"
             task.wait(3)
         else
-            for _, island in ipairs(CurrentIslands) do
+            for _, island in ipairs(CurrentIslandList) do
                 if not State.AutoChest or token ~= State.AutoToken then
                     break
                 end
 
-                CollectIsland(
+                collectIsland(
                     island,
-                    CurrentIslands,
+                    CurrentIslandList,
                     token
                 )
             end
 
             if State.AutoChest and token == State.AutoToken then
-                Collected = {}
-                Failed = {}
+                -- Only reset after the complete island route.
+                resetRouteMemory()
 
-                State.ActiveIsland = "Route completed"
+                State.ActiveIsland = "Route complete"
 
-                Notify("Route completed - scanning again")
+                notify(
+                    "Route complete - new chest cycle started"
+                )
 
-                task.wait(Config.RoutePause)
+                task.wait(CONFIG.RoutePause)
             end
         end
     end
@@ -696,35 +768,48 @@ local function RunAutoChest(token)
 end
 
 --------------------------------------------------
+-- STOP ISLAND TP
+--------------------------------------------------
+
+local function stopIslandTP()
+    State.IslandTP = false
+    State.TPTToken += 1
+end
+
+--------------------------------------------------
 -- ISLAND TP ROUTE
 --------------------------------------------------
 
-local function RunIslandTP(token)
-    Notify("Island TP started")
+local function runIslandTP(token)
+    notify("Instant TP route started")
 
     while State.IslandTP and token == State.TPTToken do
-        CurrentIslands = BuildIslandList()
+        CurrentIslandList = buildIslandList()
 
-        if #CurrentIslands == 0 then
+        if #CurrentIslandList == 0 then
             State.ActiveIsland = "No island markers"
             task.wait(3)
         else
-            for _, island in ipairs(CurrentIslands) do
+            for _, island in ipairs(CurrentIslandList) do
                 if not State.IslandTP or token ~= State.TPTToken then
                     break
                 end
 
                 State.ActiveIsland = island.name
 
-                local anchor = GetNearestAnchor(island)
+                local anchor = getNearestAnchor(island)
 
                 if anchor then
-                    InstantTP(
-                        anchor + Vector3.new(0, Config.IslandHeight, 0)
+                    instantTeleport(
+                        anchor + Vector3.new(
+                            0,
+                            CONFIG.IslandHeight,
+                            0
+                        )
                     )
                 end
 
-                task.wait(Config.IslandPause)
+                task.wait(CONFIG.IslandPause)
             end
         end
     end
@@ -736,7 +821,7 @@ end
 -- GUI PARENT
 --------------------------------------------------
 
-local function GetGuiParent()
+local function getGuiParent()
     local parent
 
     pcall(function()
@@ -745,67 +830,84 @@ local function GetGuiParent()
         end
     end)
 
-    return parent or Player:WaitForChild("PlayerGui")
+    return parent or LocalPlayer:WaitForChild("PlayerGui")
 end
 
 --------------------------------------------------
 -- GUI
 --------------------------------------------------
 
-local GUI = Instance.new("ScreenGui")
-GUI.Name = "GhostSecondSeaV3"
-GUI.ResetOnSpawn = false
-GUI.IgnoreGuiInset = true
-GUI.Parent = GetGuiParent()
+local gui = Instance.new("ScreenGui")
 
-local Main = Instance.new("Frame")
-Main.Size = UDim2.fromOffset(285, 260)
-Main.Position = UDim2.new(0, 15, 0.3, 0)
-Main.BackgroundColor3 = Color3.fromRGB(17, 22, 30)
-Main.BorderSizePixel = 0
-Main.Parent = GUI
+gui.Name = "GhostSecondSeaV4"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-Instance.new("UICorner", Main).CornerRadius =
+State.Gui = gui
+gui.Parent = getGuiParent()
+
+--------------------------------------------------
+-- MAIN FRAME
+--------------------------------------------------
+
+local main = Instance.new("Frame")
+
+main.Name = "Main"
+main.Size = UDim2.fromOffset(260, 208)
+main.Position = UDim2.new(0, 16, 0.34, 0)
+
+main.BackgroundColor3 = Color3.fromRGB(18, 22, 29)
+main.BorderSizePixel = 0
+main.Parent = gui
+
+Instance.new("UICorner", main).CornerRadius =
     UDim.new(0, 12)
 
-local Stroke = Instance.new("UIStroke", Main)
-Stroke.Color = Color3.fromRGB(50, 190, 145)
-Stroke.Thickness = 1.5
+local border = Instance.new("UIStroke", main)
+
+border.Color = Color3.fromRGB(65, 190, 145)
+border.Thickness = 1.5
 
 --------------------------------------------------
 -- TITLE
 --------------------------------------------------
 
-local Title = Instance.new("TextLabel")
-Title.Size = UDim2.new(1, -12, 0, 32)
-Title.Position = UDim2.fromOffset(6, 3)
-Title.BackgroundTransparency = 1
-Title.Text = "GHOST | SECOND SEA V3"
-Title.TextColor3 = Color3.new(1, 1, 1)
-Title.Font = Enum.Font.GothamBold
-Title.TextSize = 14
-Title.Parent = Main
+local title = Instance.new("TextLabel")
+
+title.Size = UDim2.new(1, -12, 0, 30)
+title.Position = UDim2.fromOffset(6, 3)
+
+title.BackgroundTransparency = 1
+title.Text = "GHOST  |  SECOND SEA V4"
+
+title.TextColor3 = Color3.fromRGB(240, 248, 248)
+title.TextSize = 14
+title.Font = Enum.Font.GothamBold
+
+title.Parent = main
 
 --------------------------------------------------
 -- BUTTON CREATOR
 --------------------------------------------------
 
-local function CreateButton(name, y, text)
+local function makeButton(name, y, textValue)
     local button = Instance.new("TextButton")
 
     button.Name = name
-    button.Size = UDim2.new(1, -18, 0, 38)
+    button.Size = UDim2.new(1, -18, 0, 39)
     button.Position = UDim2.fromOffset(9, y)
 
-    button.BackgroundColor3 =
-        Color3.fromRGB(48, 58, 70)
-
+    button.BackgroundColor3 = Color3.fromRGB(47, 57, 69)
     button.BorderSizePixel = 0
-    button.Text = text
+
+    button.Text = textValue
     button.TextColor3 = Color3.new(1, 1, 1)
-    button.TextSize = 11
+
+    button.TextSize = 12
     button.Font = Enum.Font.GothamBold
-    button.Parent = Main
+
+    button.Parent = main
 
     Instance.new("UICorner", button).CornerRadius =
         UDim.new(0, 8)
@@ -813,109 +915,112 @@ local function CreateButton(name, y, text)
     return button
 end
 
-local AutoButton = CreateButton(
-    "AutoChest",
-    38,
-    "1 | AUTO CHEST [OFF]"
+--------------------------------------------------
+-- TWO ORIGINAL BUTTONS
+--------------------------------------------------
+
+local autoButton = makeButton(
+    "AutoChestTeleport",
+    37,
+    "1 | AUTO CHEST + INSTANT TP [OFF]"
 )
 
-local TPButton = CreateButton(
-    "IslandTP",
+local tpButton = makeButton(
+    "IslandInstantTeleport",
     82,
-    "2 | ISLAND TP [OFF]"
-)
-
-local ESPButton = CreateButton(
-    "ESP",
-    126,
-    "3 | ESP [ON]"
+    "2 | INSTANT TP [OFF]"
 )
 
 --------------------------------------------------
 -- INFO LABELS
 --------------------------------------------------
 
-local function CreateInfo(y, text)
+local function makeInfo(y, initial)
     local label = Instance.new("TextLabel")
 
-    label.Size = UDim2.new(1, -16, 0, 19)
+    label.Size = UDim2.new(1, -16, 0, 20)
     label.Position = UDim2.fromOffset(8, y)
 
     label.BackgroundTransparency = 1
     label.TextXAlignment = Enum.TextXAlignment.Left
 
-    label.TextColor3 = Color3.fromRGB(205, 215, 225)
     label.Font = Enum.Font.Gotham
     label.TextSize = 10
-    label.Text = text
 
-    label.Parent = Main
+    label.TextColor3 = Color3.fromRGB(190, 205, 215)
+    label.Text = initial
+
+    label.Parent = main
 
     return label
 end
 
-local IslandInfo = CreateInfo(171, "Island: Waiting")
-local ChestInfo = CreateInfo(190, "Available: 0 | Collected: 0")
-local FailedInfo = CreateInfo(209, "Failed: 0")
+local islandInfo = makeInfo(
+    128,
+    "Island: Waiting"
+)
+
+local chestInfo = makeInfo(
+    148,
+    "Chests: 0 | Collected: 0"
+)
+
+local routeInfo = makeInfo(
+    168,
+    "Cycle: 1 | Failed: 0"
+)
 
 --------------------------------------------------
--- BUTTON UPDATE
+-- UPDATE BUTTONS
 --------------------------------------------------
 
-local function UpdateButtons()
-    AutoButton.Text = State.AutoChest
-        and "1 | AUTO CHEST [ON]"
-        or "1 | AUTO CHEST [OFF]"
+local function updateButtons()
+    autoButton.Text = State.AutoChest
+        and "1 | AUTO CHEST + TP [ON]"
+        or "1 | AUTO CHEST + TP [OFF]"
 
-    AutoButton.BackgroundColor3 = State.AutoChest
-        and Color3.fromRGB(25, 135, 85)
-        or Color3.fromRGB(48, 58, 70)
+    autoButton.BackgroundColor3 = State.AutoChest
+        and Color3.fromRGB(26, 135, 88)
+        or Color3.fromRGB(47, 57, 69)
 
-    TPButton.Text = State.IslandTP
-        and "2 | ISLAND TP [ON]"
-        or "2 | ISLAND TP [OFF]"
+    tpButton.Text = State.IslandTP
+        and "2 | INSTANT TP [ON]"
+        or "2 | INSTANT TP [OFF]"
 
-    TPButton.BackgroundColor3 = State.IslandTP
-        and Color3.fromRGB(40, 105, 175)
-        or Color3.fromRGB(48, 58, 70)
-
-    ESPButton.Text = State.ESP
-        and "3 | ESP [ON]"
-        or "3 | ESP [OFF]"
-
-    ESPButton.BackgroundColor3 = State.ESP
-        and Color3.fromRGB(110, 90, 170)
-        or Color3.fromRGB(48, 58, 70)
+    tpButton.BackgroundColor3 = State.IslandTP
+        and Color3.fromRGB(42, 105, 170)
+        or Color3.fromRGB(47, 57, 69)
 end
 
 --------------------------------------------------
--- DRAGGABLE GUI
+-- DRAG GUI
 --------------------------------------------------
 
 do
     local dragging = false
-    local dragStart
-    local startPosition
+    local dragStart = nil
+    local startPosition = nil
 
-    Title.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.Touch
-        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+    title.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
 
             dragging = true
             dragStart = input.Position
-            startPosition = Main.Position
+            startPosition = main.Position
         end
     end)
 
     UserInputService.InputChanged:Connect(function(input)
-        if not dragging then return end
-
-        if input.UserInputType == Enum.UserInputType.Touch
-        or input.UserInputType == Enum.UserInputType.MouseMovement then
+        if dragging
+        and (
+            input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch
+        ) then
 
             local delta = input.Position - dragStart
 
-            Main.Position = UDim2.new(
+            main.Position = UDim2.new(
                 startPosition.X.Scale,
                 startPosition.X.Offset + delta.X,
                 startPosition.Y.Scale,
@@ -925,8 +1030,8 @@ do
     end)
 
     UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.Touch
-        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
 
             dragging = false
         end
@@ -934,250 +1039,18 @@ do
 end
 
 --------------------------------------------------
--- ESP ROOT
---------------------------------------------------
-
-local ESPFolder = Instance.new("Folder")
-ESPFolder.Name = "GhostV3_LocalESP"
-ESPFolder.Parent = Workspace
-
---------------------------------------------------
--- ESP BILLBOARD
---------------------------------------------------
-
-local function CreateBillboard(part, text, color, height)
-    if not part then return nil end
-
-    local billboard = Instance.new("BillboardGui")
-
-    billboard.Name = "GhostV3Billboard"
-    billboard.Adornee = part
-    billboard.AlwaysOnTop = true
-    billboard.LightInfluence = 0
-    billboard.Size = UDim2.fromOffset(175, 32)
-    billboard.StudsOffset = Vector3.new(0, height or 3, 0)
-    billboard.Parent = ESPFolder
-
-    local label = Instance.new("TextLabel")
-
-    label.Size = UDim2.fromScale(1, 1)
-    label.BackgroundColor3 = Color3.fromRGB(15, 20, 28)
-    label.BackgroundTransparency = 0.2
-    label.BorderSizePixel = 0
-
-    label.Text = text
-    label.TextColor3 = color
-    label.TextStrokeTransparency = 0.4
-
-    label.TextSize = 10
-    label.Font = Enum.Font.GothamBold
-
-    label.Parent = billboard
-
-    Instance.new("UICorner", label).CornerRadius =
-        UDim.new(0, 5)
-
-    return billboard, label
-end
-
---------------------------------------------------
--- REMOVE ESP
---------------------------------------------------
-
-local function RemoveChestESP(chest)
-    local item = ChestESP[chest]
-
-    if not item then return end
-
-    pcall(function()
-        item.billboard:Destroy()
-    end)
-
-    pcall(function()
-        item.highlight:Destroy()
-    end)
-
-    ChestESP[chest] = nil
-end
-
-local function ClearIslandESP()
-    for marker, item in pairs(IslandESP) do
-        pcall(function()
-            item:Destroy()
-        end)
-
-        IslandESP[marker] = nil
-    end
-end
-
---------------------------------------------------
--- ESP UPDATE
---------------------------------------------------
-
-local function UpdateESP()
-    if not State.ESP then
-        for chest in pairs(ChestESP) do
-            RemoveChestESP(chest)
-        end
-
-        ClearIslandESP()
-        return
-    end
-
-    CurrentIslands = BuildIslandList()
-
-    local chests = GetAvailableChests()
-
-    State.AvailableChests = #chests
-
-    local live = {}
-
-    for index, chest in ipairs(chests) do
-        if index > Config.MaxChestESP then
-            break
-        end
-
-        live[chest] = true
-
-        local part = GetAdornee(chest)
-
-        if part then
-            local _, _, root = GetCharacter()
-
-            local distance = "?"
-
-            local position = GetPosition(chest)
-
-            if root and position then
-                distance = tostring(
-                    math.floor(
-                        (root.Position - position).Magnitude
-                    )
-                )
-            end
-
-            local islandKey = GetChestIsland(
-                chest,
-                CurrentIslands
-            )
-
-            local islandName = "Unknown"
-
-            for _, island in ipairs(CurrentIslands) do
-                if island.key == islandKey then
-                    islandName = island.name
-                    break
-                end
-            end
-
-            local item = ChestESP[chest]
-
-            if not item then
-                local billboard, label = CreateBillboard(
-                    part,
-                    "CHEST",
-                    Color3.fromRGB(100, 255, 140),
-                    3
-                )
-
-                local highlight = Instance.new("Highlight")
-
-                highlight.Name = "GhostV3Highlight"
-                highlight.Adornee = chest
-                highlight.FillTransparency = 1
-                highlight.OutlineColor =
-                    Color3.fromRGB(75, 255, 135)
-
-                highlight.DepthMode =
-                    Enum.HighlightDepthMode.AlwaysOnTop
-
-                highlight.Parent = ESPFolder
-
-                item = {
-                    billboard = billboard,
-                    label = label,
-                    highlight = highlight
-                }
-
-                ChestESP[chest] = item
-            end
-
-            if item.label then
-                item.label.Text = string.format(
-                    "CHEST | %s | %s studs",
-                    islandName,
-                    distance
-                )
-            end
-
-            if item.billboard then
-                item.billboard.Adornee = part
-            end
-
-            if item.highlight then
-                item.highlight.Adornee = chest
-            end
-        end
-    end
-
-    for chest in pairs(ChestESP) do
-        if not live[chest] or not chest.Parent then
-            RemoveChestESP(chest)
-        end
-    end
-
-    --------------------------------------------------
-    -- ISLAND ESP
-    --------------------------------------------------
-
-    local islandLive = {}
-
-    for _, island in ipairs(CurrentIslands) do
-        for _, anchor in ipairs(island.anchors) do
-            local marker = anchor.instance
-            local part = GetAdornee(marker)
-
-            if part then
-                islandLive[marker] = true
-
-                if not IslandESP[marker] then
-                    local billboard = CreateBillboard(
-                        part,
-                        "ISLAND: " .. island.name,
-                        Color3.fromRGB(110, 190, 255),
-                        8
-                    )
-
-                    IslandESP[marker] = billboard
-                end
-            end
-        end
-    end
-
-    for marker, billboard in pairs(IslandESP) do
-        if not islandLive[marker] or not marker.Parent then
-            pcall(function()
-                billboard:Destroy()
-            end)
-
-            IslandESP[marker] = nil
-        end
-    end
-end
-
---------------------------------------------------
 -- BUTTON 1
+-- AUTO CHEST + INSTANT TP
 --------------------------------------------------
 
-AutoButton.Activated:Connect(function()
+autoButton.Activated:Connect(function()
     if State.AutoChest then
         State.AutoChest = false
         State.AutoToken += 1
 
-        Notify("Auto Chest stopped")
+        notify("Auto Chest stopped")
     else
-        State.IslandTP = false
-        State.TPTToken += 1
+        stopIslandTP()
 
         State.AutoChest = true
         State.AutoToken += 1
@@ -1185,33 +1058,23 @@ AutoButton.Activated:Connect(function()
         local token = State.AutoToken
 
         task.spawn(function()
-            local ok, err = pcall(function()
-                RunAutoChest(token)
-            end)
-
-            if not ok then
-                State.LastError = tostring(err)
-                State.AutoChest = false
-
-                Notify("Auto Chest error - check console")
-                warn("[GHOST V3]", err)
-            end
+            runAutoChest(token)
         end)
     end
 
-    UpdateButtons()
+    updateButtons()
 end)
 
 --------------------------------------------------
 -- BUTTON 2
+-- INSTANT TP ONLY
 --------------------------------------------------
 
-TPButton.Activated:Connect(function()
+tpButton.Activated:Connect(function()
     if State.IslandTP then
-        State.IslandTP = false
-        State.TPTToken += 1
+        stopIslandTP()
 
-        Notify("Island TP stopped")
+        notify("Instant TP stopped")
     else
         State.AutoChest = false
         State.AutoToken += 1
@@ -1222,115 +1085,88 @@ TPButton.Activated:Connect(function()
         local token = State.TPTToken
 
         task.spawn(function()
-            local ok, err = pcall(function()
-                RunIslandTP(token)
-            end)
-
-            if not ok then
-                State.LastError = tostring(err)
-                State.IslandTP = false
-
-                Notify("Island TP error - check console")
-                warn("[GHOST V3]", err)
-            end
+            runIslandTP(token)
         end)
+
+        notify("Instant TP route started")
     end
 
-    UpdateButtons()
+    updateButtons()
 end)
 
 --------------------------------------------------
--- BUTTON 3
---------------------------------------------------
-
-ESPButton.Activated:Connect(function()
-    State.ESP = not State.ESP
-
-    UpdateButtons()
-
-    if State.ESP then
-        Notify("ESP enabled")
-    else
-        Notify("ESP disabled")
-    end
-end)
-
---------------------------------------------------
--- SCANNER
+-- INTERNAL SCANNER
+-- NO VISIBLE ESP
 --------------------------------------------------
 
 task.spawn(function()
-    while GUI.Parent do
-        local ok, err = pcall(function()
-            UpdateESP()
+    while gui.Parent do
+        pcall(function()
+            CurrentIslandList = buildIslandList()
 
-            IslandInfo.Text =
-                "Island: " .. tostring(State.ActiveIsland)
+            local chests = getAvailableChests()
 
-            ChestInfo.Text = string.format(
-                "Available: %d | Collected: %d",
-                State.AvailableChests,
-                State.CollectedCount
-            )
-
-            FailedInfo.Text = string.format(
-                "Failed: %d | ESP: %s",
-                State.FailedCount,
-                State.ESP and "ON" or "OFF"
-            )
-
-            UpdateButtons()
+            State.AvailableChests = #chests
         end)
 
-        if not ok then
-            State.LastError = tostring(err)
-            warn("[GHOST V3 SCANNER]", err)
-        end
+        islandInfo.Text =
+            "Island: " .. tostring(State.ActiveIsland)
 
-        task.wait(Config.ScannerInterval)
+        chestInfo.Text = string.format(
+            "Chests: %d | Collected: %d",
+            State.AvailableChests,
+            State.CollectedCount
+        )
+
+        routeInfo.Text = string.format(
+            "Cycle: %d | Failed: %d",
+            State.CycleNumber,
+            State.FailedCount
+        )
+
+        updateButtons()
+
+        task.wait(CONFIG.ScannerInterval)
     end
+end)
+
+--------------------------------------------------
+-- CHARACTER RESPAWN
+--------------------------------------------------
+
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(1)
 end)
 
 --------------------------------------------------
 -- CLEANUP
 --------------------------------------------------
 
-local function Cleanup()
+local function cleanup()
     State.AutoChest = false
     State.IslandTP = false
 
     State.AutoToken += 1
     State.TPTToken += 1
 
-    for chest in pairs(ChestESP) do
-        RemoveChestESP(chest)
+    if State.Gui then
+        pcall(function()
+            State.Gui:Destroy()
+        end)
+
+        State.Gui = nil
     end
-
-    ClearIslandESP()
-
-    pcall(function()
-        ESPFolder:Destroy()
-    end)
-
-    pcall(function()
-        GUI:Destroy()
-    end)
 end
 
-Env.GhostV3Cleanup = Cleanup
-Env.GhostV3State = State
+SharedEnv.GhostSecondSeaCleanup = cleanup
+SharedEnv.GhostSecondSeaState = State
 
 --------------------------------------------------
 -- START
 --------------------------------------------------
 
-UpdateButtons()
+updateButtons()
 
-Notify("GHOST SECOND SEA V3 loaded")
-
-print("--------------------------------")
-print("GHOST SECOND SEA V3")
-print("Auto Chest: Ready")
-print("Island TP: Ready")
-print("Local ESP: Ready")
-print("--------------------------------")
+notify(
+    "GHOST V4 Loaded | No Visible ESP | 2 Buttons"
+)
